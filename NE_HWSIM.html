@@ -4923,7 +4923,7 @@
       if (p === 'to') {
         const from = out[out.length - 1];
         const to = parseInt(parts[++i], 10);
-        if (isNaN(to) || isNaN(from)) return null;
+        if (isNaN(to) || isNaN(from) || to < from) return null;
         for (let v = from + 1; v <= to && v <= 4094; v++) out.push(v);
         continue;
       }
