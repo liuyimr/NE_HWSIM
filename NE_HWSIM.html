@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <!--
   NE_HWSIM —— 华为 VRP 网络实训模拟器（单文件版）
-  版本：v2.3.3
+  版本：v2.4.0
 
   Copyright (c) 2026 新易科技工作室 NewE
   作者：Liuyi  <yimr@sohu.com>
@@ -115,6 +115,8 @@
   .pal{
     display:flex;align-items:center;gap:9px;padding:9px 10px;border-radius:8px;
     border:1px solid var(--line);background:var(--bg3);transition:.12s;text-align:left;
+    /* 从设备库拖到画布：触摸端必须关掉浏览器手势，否则拖到一半会被当成滚动取消 */
+    touch-action:none;user-select:none;
   }
   .pal:hover{border-color:var(--cy);background:#1f2733}
   .pal .ic{
@@ -1101,6 +1103,33 @@
   html[data-theme="light"] .side::-webkit-scrollbar-thumb{background:#c6d0dc}
   html[data-theme="light"] ::-webkit-scrollbar-thumb{background:#c6d0dc}
   html[data-theme="light"] ::-webkit-scrollbar-thumb:hover{background:#a9b6c6}
+
+  /* ---------- 设备库拖放到画布：跟手的幽灵 ---------- */
+  /* 复用 .pal 的外形，只改定位；transition:none 是关键 —— 主题层给 .pal 加了 0.1s transform 过渡，
+     幽灵带过渡就会追着鼠标甩尾。 */
+  .pal.drag-src{opacity:.45}
+  .pal-ghost{
+    position:fixed;left:0;top:0;z-index:9999;margin:0;pointer-events:none;
+    transition:none !important;opacity:.9;border-style:dashed;border-color:#4a5f75;
+    box-shadow:var(--sh-2);
+  }
+  /* 进入画布范围：实线 + 亮边，表示松手就落在这里 */
+  .pal-ghost.ok{
+    border-style:solid;border-color:var(--cy);opacity:1;
+    box-shadow:var(--sh-2), 0 0 0 1px rgba(47,129,247,.35), 0 0 18px rgba(47,129,247,.25);
+  }
+  /* 「T 文字」按钮拖到画布：同设备库的幽灵，只覆盖定位（按钮本身是 absolute 定位在画布左下角） */
+  .note-btn{touch-action:none;user-select:none}
+  .note-btn.drag-src{opacity:.45}
+  .note-ghost{
+    position:fixed;left:0;top:0;bottom:auto;z-index:9999;margin:0;pointer-events:none;
+    transition:none !important;opacity:.9;border-style:dashed;border-color:#4a5f75;
+    box-shadow:var(--sh-2);white-space:nowrap;box-sizing:border-box;
+  }
+  .note-ghost.ok{
+    border-style:solid;border-color:var(--cy);opacity:1;
+    box-shadow:var(--sh-2), 0 0 0 1px rgba(47,129,247,.35), 0 0 18px rgba(47,129,247,.25);
+  }
 </style>
 <script>
 /* 旧浏览器补丁：String.prototype.padStart / padEnd（Chrome 57+ 才有）。
@@ -10444,7 +10473,7 @@
   /* ------------------------------ 版本信息 ------------------------------ */
   /* 版本号的唯一来源：改这一处即可。
      build.mjs 会把它读出来写进产物开头的注释，所以交付文件本身也能看出是哪个版本。 */
-  const APP_VERSION = '2.3.3';
+  const APP_VERSION = '2.4.0';
   const APP_INFO = {
     name: '新易网络沙盘',
     tagline: '华为 VRP 命令实训 · 单文件离线版',
@@ -10653,31 +10682,128 @@
       )
       .join('');
     $('palette').querySelectorAll('.pal').forEach((b) => {
-      b.onclick = () => {
+      const key = b.dataset.k;
+      const activate = () => {
         // 服务器有两种系统，命令和配置文件完全不同 —— 加之前先让用户选一次，
         // 而不是默认塞一台 Windows 让人到终端里慢慢找 os linux。
-        if (b.dataset.k === 'Server') return pickServerOs(b);
-        addFromPalette(b.dataset.k);
+        if (key === 'Server') return pickServerOs(b);
+        addFromPalette(key);
       };
+      /* ❗单击不能只靠 onclick：bindGestures 的 pointerdown 会 setPointerCapture，
+         在本机浏览器上这样 pointerup 之后**不会**再合成 click —— 挂了 bindGestures 的按钮，
+         单击必须走 onTap。onclick 只留给键盘（Enter/Space 触发，detail === 0）。 */
+      b.onclick = () => {
+        if (palJustDragged) return; // 拖拽结束后万一浏览器补发 click，别又往中心加一台
+        if (Date.now() - palTapAt < 400) return; // pointerup 时 onTap 已处理过
+        activate();
+      };
+      // 按住拖到画布上：松手处就是新卡片的位置；不拖（单击）走 onTap
+      bindGestures(b, {
+        onTap: () => {
+          palTapAt = Date.now();
+          activate();
+        },
+        onMove: (ev, ctx) => {
+          if (!ctx.moved) return;
+          if (!palDrag) beginPalDrag(key, b, ev);
+          movePalDrag(ev);
+        },
+        onUp: (ev, ctx) => {
+          if (ctx.moved) endPalDrag(ev);
+        },
+        onCancel: () => cancelPalDrag()
+      });
     });
   }
 
-  /** 把新设备放到「当前可见画布」的中心（设备库点击与服务器选择菜单共用） */
-  function addFromPalette(key, opts) {
+  /* ---------------- 设备库 → 画布 拖放 ---------------- */
+  let palDrag = null; // { key, btn, ghost, ok }
+  let palJustDragged = false; // 拖完那一下浏览器可能补一次 click
+  let palTapAt = 0;           // 上次 onTap 处理的时刻（防止 onclick 再执行一遍）
+
+  function palInStage(ev) {
+    const r = $('stage').getBoundingClientRect();
+    return ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+  }
+  function beginPalDrag(key, btn, ev) {
+    const r = btn.getBoundingClientRect();
+    const ghost = document.createElement('div');
+    ghost.className = 'pal pal-ghost';
+    ghost.innerHTML = btn.innerHTML; // 外观跟按住的按钮一致（图标 + 名称）
+    ghost.style.width = Math.round(r.width) + 'px';
+    ghost.style.height = Math.round(r.height) + 'px';
+    document.body.appendChild(ghost);
+    btn.classList.add('drag-src');
+    palDrag = { key, btn, ghost, ok: false };
+    movePalDrag(ev);
+  }
+  function movePalDrag(ev) {
+    if (!palDrag) return;
+    palDrag.ghost.style.transform = `translate3d(${ev.clientX}px, ${ev.clientY}px, 0) translate(-50%, -50%)`;
+    const ok = palInStage(ev);
+    if (ok !== palDrag.ok) {
+      palDrag.ok = ok;
+      palDrag.ghost.classList.toggle('ok', ok); // 在画布里：实线亮边，表示松手就能放下
+    }
+  }
+  function endPalDrag(ev) {
+    const cur = palDrag;
+    if (!cur) return;
+    palDrag = null;
+    cur.ghost.remove();
+    cur.btn.classList.remove('drag-src');
+    palJustDragged = true;
+    setTimeout(() => { palJustDragged = false; }, 0);
+    if (!palInStage(ev)) return; // 松在画布外 = 取消，什么都不加
+    const w = screenToWorld(ev.clientX, ev.clientY);
+    const at = { x: w.x, y: w.y }; // 落点 = 新卡片中心
+    if (cur.key === 'Server') {
+      // 服务器要先选系统：菜单贴着落点弹出，选完仍然放在这里
+      const px = ev.clientX;
+      const py = ev.clientY;
+      return pickServerOs(
+        { getBoundingClientRect: () => ({ left: px - 12, right: px + 12, top: py - 12, bottom: py + 12, width: 24, height: 24 }) },
+        at
+      );
+    }
+    addFromPalette(cur.key, null, at);
+  }
+  function cancelPalDrag() {
+    if (!palDrag) return;
+    palDrag.ghost.remove();
+    palDrag.btn.classList.remove('drag-src');
+    palDrag = null;
+  }
+
+  /** 把新设备加到画布上。
+      · 不带 at：放到「当前可见画布」的中心（设备库点击与服务器选择菜单共用）
+      · 带 at（世界坐标）：从设备库拖到画布后松手的位置，作为新卡片的中心（被夹在画布可视范围内） */
+  function addFromPalette(key, opts, at) {
     const m = metrics();
     const rect = $('stage').getBoundingClientRect();
-    const w = screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    const half = key === 'PC' ? m.pcW : m.cardW;
-    // 加一点随机偏移，连续加多台不会完全重叠
-    const n = E.Net.devices.length;
-    const dx = (n % 3) * 34 - 34;
-    const dy = (n % 4) * 30 - 30;
-    const d = E.Net.addDevice(key, Math.round(w.x - half / 2 + dx), Math.round(w.y - 60 + dy), opts);
+    const d = E.Net.addDevice(key, 0, 0, opts);
     autoName(d);
+    if (at) {
+      const tl = screenToWorld(rect.left + 8, rect.top + 8);
+      const br = screenToWorld(rect.right - 8, rect.bottom - 8);
+      const cw = cardW(d);
+      const ch = cardHeight(d);
+      d.x = Math.round(Math.max(tl.x, Math.min(Math.max(tl.x, br.x - cw), at.x - cw / 2)));
+      d.y = Math.round(Math.max(tl.y, Math.min(Math.max(tl.y, br.y - ch), at.y - ch / 2)));
+    } else {
+      const w = screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      const half = key === 'PC' ? m.pcW : m.cardW;
+      // 加一点随机偏移，连续加多台不会完全重叠
+      const n = E.Net.devices.length;
+      const dx = (n % 3) * 34 - 34;
+      const dy = (n % 4) * 30 - 30;
+      d.x = Math.round(w.x - half / 2 + dx);
+      d.y = Math.round(w.y - 60 + dy);
+    }
     render();
-    bringIntoView(d); // 万一落点被算到视口外（画布尺寸异常），把它拉回来
+    if (!at) bringIntoView(d); // 拖放落点本来就在视口里，不用再拉视角
     const osTxt = d.type === 'server' ? (d.os === 'linux' ? '（Linux）' : '（Windows）') : '';
-    toast(`已添加 ${d.hostname}${osTxt}，拖动卡片摆放位置`, 'good');
+    toast(at ? `已添加 ${d.hostname}${osTxt}` : `已添加 ${d.hostname}${osTxt}，拖动卡片摆放位置`, 'good');
     return d;
   }
 
@@ -10702,7 +10828,7 @@
     if (ev.key === 'Escape') closeServerOsMenu();
   }
 
-  function pickServerOs(anchor) {
+  function pickServerOs(anchor, at) {
     if (osMenuEl) { closeServerOsMenu(); return; } // 再点一次同一个按钮 = 收起
     const menu = document.createElement('div');
     menu.className = 'os-menu';
@@ -10737,7 +10863,7 @@
         ev.stopPropagation();
         const os = btn.dataset.os;
         closeServerOsMenu();
-        addFromPalette('Server', { os });
+        addFromPalette('Server', { os }, at);
       };
     });
     // 点别处 / 按 Esc 收起；这两个监听器在 closeServerOsMenu 里摘掉，不会越积越多
@@ -11195,14 +11321,74 @@
     renderNotes();
   }
 
-  function addNote() {
-    const w = screenToWorld(window.innerWidth / 2, window.innerHeight / 2);
-    const n = E.Net.addLabel(w.x - 40, w.y - 14, '');
+  /** 新建一条文字注释并进入编辑。
+      · 不带 at：点「T 文字」按钮 —— 落在「当前可见画布」正中
+      · 带 at（世界坐标）：从按钮拖到画布的松手位置，作为注释框左上角（夹在画布可视范围内） */
+  function addNote(at) {
+    const rect = $('stage').getBoundingClientRect();
+    let x, y;
+    if (at) {
+      const tl = screenToWorld(rect.left + 8, rect.top + 8);
+      const br = screenToWorld(rect.right - 8, rect.bottom - 8);
+      const nw = 100, nh = 26; // 注释框初始最小尺寸（textarea 最小宽 90 + padding）
+      x = Math.max(tl.x, Math.min(Math.max(tl.x, br.x - nw), at.x));
+      y = Math.max(tl.y, Math.min(Math.max(tl.y, br.y - nh), at.y));
+    } else {
+      const w = screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      x = w.x - 40;
+      y = w.y - 14;
+    }
+    const n = E.Net.addLabel(Math.round(x), Math.round(y), '');
     UI.selNote = n.id;
     UI.editingNote = n.id;
     persist();
     renderNotes();
     return n;
+  }
+
+  /* ---------------- 「T 文字」按钮 → 画布 拖放（在松手处新建注释） ---------------- */
+  let noteDrag = null; // { btn, ghost, ok }
+  let noteJustDragged = false; // 拖完那一下浏览器可能补一次 click
+  let noteTapAt = 0;           // 上次 onTap 处理的时刻（挡住补发的 onclick）
+
+  function beginNoteDrag(btn, ev) {
+    const ghost = document.createElement('div');
+    ghost.className = 'note-btn note-ghost';
+    ghost.innerHTML = btn.innerHTML; // 外观跟按住的按钮一致（T + 文字）
+    // 不给幽灵写死宽高：button 的宽度取整后和 div 的内容区差半像素，「文字」就会被挤成竖排。
+    // 让它按内容自然撑开（.note-ghost 有 white-space:nowrap），尺寸和原按钮一致。
+    document.body.appendChild(ghost);
+    btn.classList.add('drag-src');
+    noteDrag = { btn, ghost, ok: false };
+    moveNoteDrag(ev);
+  }
+  function moveNoteDrag(ev) {
+    if (!noteDrag) return;
+    noteDrag.ghost.style.transform = `translate3d(${ev.clientX}px, ${ev.clientY}px, 0) translate(-50%, -50%)`;
+    const ok = palInStage(ev);
+    if (ok !== noteDrag.ok) {
+      noteDrag.ok = ok;
+      noteDrag.ghost.classList.toggle('ok', ok);
+    }
+  }
+  function endNoteDrag(ev) {
+    const cur = noteDrag;
+    if (!cur) return;
+    noteDrag = null;
+    cur.ghost.remove();
+    cur.btn.classList.remove('drag-src');
+    noteJustDragged = true;
+    setTimeout(() => { noteJustDragged = false; }, 0);
+    if (!palInStage(ev)) return; // 松在画布外 = 取消，什么都不加
+    const w = screenToWorld(ev.clientX, ev.clientY);
+    addNote({ x: w.x, y: w.y });
+    toast('输入注释文字，点空白处完成；长按/右键可删除', 'good');
+  }
+  function cancelNoteDrag() {
+    if (!noteDrag) return;
+    noteDrag.ghost.remove();
+    noteDrag.btn.classList.remove('drag-src');
+    noteDrag = null;
   }
 
   function removeNote(l) {
@@ -13571,7 +13757,7 @@
       <div class="mb">
         <h4 class="sec">四步上手</h4>
         <ul class="steps">
-          <li><span class="n">1</span><span>点左侧「设备库」里的设备，把它加到画布上；拖动标题栏可移动。</span></li>
+          <li><span class="n">1</span><span>点左侧「设备库」里的设备，把它加到画布上；也可以<b>按住直接拖到画布上的指定位置</b>再松手。拖动标题栏可移动。</span></li>
           <li><span class="n">2</span><span>先点一个灰色端口，再点另一个灰色端口，即完成连线。按 Esc 取消当前选择。</span></li>
           <li><span class="n">3</span><span>双击设备打开命令行，输入华为 VRP 命令，例如 <code>system-view</code>。</span></li>
           <li><span class="n">4</span><span>双击 PC 输入 <code>ip 192.168.10.1 24</code> 配地址，再 <code>ping</code> 目标地址验证。</span></li>
@@ -13641,7 +13827,7 @@
           <div class="r"><b>改接</b><span>在连线上按住拖动 → 拖到另一个空闲端口松手，就把那一端改接过去了</span></div>
           <div class="r"><b>打开命令行</b><span>双击设备卡片</span></div>
           <div class="r"><b>删除设备</b><span>点设备右上角 ×，或右键设备；选中后按 Delete 键</span></div>
-          <div class="r"><b>加文字注释</b><span>点画布左下角的 <b>T 文字</b>，直接在画布上写注释；拖动可移动，双击可改字，右键或长按删除</span></div>
+          <div class="r"><b>加文字注释</b><span>点画布左下角的 <b>T 文字</b>，直接在画布上写注释；<b>按住它拖到画布上松手，注释就落在松手处</b>。拖动可移动，双击可改字，右键或长按删除</span></div>
           <div class="r"><b>端口颜色</b><span>灰＝未连线，绿＝已连通，红＝已 shutdown，紫＝Trunk 口，黄＝当前选中待连线</span></div>
           <div class="r"><b>端口形状</b><span>方形＝电口（RJ45），圆形＝光口（SFP），<b>圆角＝光电复用 Combo</b>（接电口就用电、接光口就用光，二选一，一个口只能接一条线）</span></div>
         </div>
@@ -13656,7 +13842,7 @@
           <div class="r"><b>打开命令行</b><span><b>连点两下</b>设备卡片（点一下是选中）</span></div>
           <div class="r"><b>删除设备</b><span>点卡片右上角 ×；或<b>长按</b>卡片头部</span></div>
           <div class="r"><b>看端口详情</b><span>长按端口（手机的触摸屏没有"鼠标悬停"，用小气泡显示状态）</span></div>
-          <div class="r"><b>加文字注释</b><span>点左下角 <b>T 文字</b> → 直接写；<b>连点两下</b>改字、拖动移动、<b>长按</b>删除</span></div>
+          <div class="r"><b>加文字注释</b><span>点左下角 <b>T 文字</b> → 直接写；<b>按住拖到画布上松手 → 落在那里</b>；<b>连点两下</b>改字、拖动移动、<b>长按</b>删除</span></div>
           <div class="r"><b>顶部按钮</b><span>窄屏只留「实训实验 / 命令行 / 更多 ⋯」，其余在「更多」里</span></div>
         </div>
         <h4 class="sec">命令行的展开与收起</h4>
@@ -13707,7 +13893,7 @@
           <div class="r"><b>形态</b><span>单个 HTML 文件，双击即用。没有后端、没有账号、<b>不联网、不采集任何数据</b> —— 断网也能正常跑。</span></div>
           <div class="r"><b>内置</b><span>26 个实训实验，按知识域分 6 组（交换与局域网 / 路由与互连 / 网络服务 / 安全与访问控制 / 运维与高可用 / 排错实训）· 6 种设备（S5700-28C-EI / S3700-28TP-EI / AR6121E / USG6000V / Server（Windows·Linux）/ PC）· 华为 VRP 命令行</span></div>
           <div class="r"><b>端口</b><span>按真机型号还原，含<b>光电复用（Combo）口</b> —— 接网线用电口、插光模块用光口，二选一</span></div>
-          <div class="r"><b>体积</b><span>约 657 KB 的单个 HTML 文件，不需要安装任何东西</span></div>
+          <div class="r"><b>体积</b><span>约 666 KB 的单个 HTML 文件，不需要安装任何东西</span></div>
           <div class="r"><b>许可</b><span><b>MIT License</b> —— 可以自由使用、修改、商用，甚至不用告诉我</span></div>
         </div>
 
@@ -13909,10 +14095,33 @@
     $('btnClear').onclick = acts.clear;
     const noteBtn = $('btnNote');
     if (noteBtn) {
-      noteBtn.onclick = () => {
+      const activateNote = () => {
         addNote();
         toast('输入注释文字，点空白处完成；长按/右键可删除', 'good');
       };
+      /* 同设备库：挂了 bindGestures 后 pointerdown 会 setPointerCapture，
+         本机浏览器不再合成 click —— 单击必须走 onTap；onclick 只留给键盘（Enter/Space）。 */
+      noteBtn.onclick = () => {
+        if (noteJustDragged) return;
+        if (Date.now() - noteTapAt < 400) return;
+        activateNote();
+      };
+      // 按住拖到画布上松手：在落点新建注释并进入编辑；不拖（单击）仍加在画布中心
+      bindGestures(noteBtn, {
+        onTap: () => {
+          noteTapAt = Date.now();
+          activateNote();
+        },
+        onMove: (ev, ctx) => {
+          if (!ctx.moved) return;
+          if (!noteDrag) beginNoteDrag(noteBtn, ev);
+          moveNoteDrag(ev);
+        },
+        onUp: (ev, ctx) => {
+          if (ctx.moved) endNoteDrag(ev);
+        },
+        onCancel: () => cancelNoteDrag()
+      });
     }
 
     // 窄屏下顶栏放不下 7 个按钮，收进「更多」菜单
